@@ -66,6 +66,7 @@ import { isLikelyChallengePage } from "../utils/html/interstitials";
 import { runParseSubprocess } from "../utils/html/parseSubprocess";
 import { installRedirectGuard } from "../utils/redirectGuard";
 import { CAPTURED_ASSETS, span, traced } from "./common";
+import { capturePageScreenshot } from "./screenshot";
 
 let initPromise: Promise<void> | null = null;
 
@@ -702,44 +703,57 @@ async function setupPage(
 function captureAsset(
   ctx: CrawlContext,
   kind: keyof typeof CAPTURED_ASSETS,
-  capture: () => Promise<Buffer>,
+  capture: (signal: AbortSignal) => Promise<Buffer>,
 ): Promise<Buffer | undefined> {
   const { abortSignal, log } = ctx;
   const { captureSpanName, label } = CAPTURED_ASSETS[kind];
   return span(captureSpanName, async () => {
-    const { data, error } = await tryCatch(
-      raceWith<Buffer>(
-        capture(),
-        timeoutRace<Buffer>(
-          serverConfig.crawler.screenshotTimeoutSec * 1000,
-          () => {
-            throw new Error(
-              "TIMED_OUT, consider increasing CRAWLER_SCREENSHOT_TIMEOUT_SEC",
-            );
-          },
-        ),
-        abortRaceResolve(abortSignal, Buffer.from("")),
-      ),
-    );
-    abortSignal.throwIfAborted();
-    if (error) {
-      log.warn(`Failed to capture the ${label}. Reason: ${error}`);
-      return undefined;
+    const captureController = new AbortController();
+    const onParentAbort = () => captureController.abort(abortSignal.reason);
+    if (abortSignal.aborted) {
+      captureController.abort(abortSignal.reason);
+    } else {
+      abortSignal.addEventListener("abort", onParentAbort, { once: true });
     }
-    setSpanAttributes({ "asset.size": data.byteLength });
-    log.info(`Captured the ${label} (${data.byteLength} bytes)`);
-    return data;
+    try {
+      const { data, error } = await tryCatch(
+        raceWith<Buffer>(
+          capture(captureController.signal),
+          timeoutRace<Buffer>(
+            serverConfig.crawler.screenshotTimeoutSec * 1000,
+            () => {
+              const timeoutErr = new Error(
+                "TIMED_OUT, consider increasing CRAWLER_SCREENSHOT_TIMEOUT_SEC",
+              );
+              captureController.abort(timeoutErr);
+              throw timeoutErr;
+            },
+          ),
+          abortRaceResolve(abortSignal, Buffer.from("")),
+        ),
+      );
+      abortSignal.throwIfAborted();
+      if (error) {
+        log.warn(`Failed to capture the ${label}. Reason: ${error}`);
+        return undefined;
+      }
+      setSpanAttributes({ "asset.size": data.byteLength });
+      log.info(`Captured the ${label} (${data.byteLength} bytes)`);
+      return data;
+    } finally {
+      abortSignal.removeEventListener("abort", onParentAbort);
+    }
   });
 }
 
 function captureScreenshot(ctx: CrawlContext, page: Page) {
-  return captureAsset(ctx, "screenshot", () =>
-    page.screenshot({
-      // If you change this, change the content type in CAPTURED_ASSETS too.
-      type: "jpeg",
-      fullPage: serverConfig.crawler.fullPageScreenshot,
-      quality: 80,
-    }),
+  return captureAsset(ctx, "screenshot", (signal) =>
+    capturePageScreenshot(
+      page,
+      { fullPage: serverConfig.crawler.fullPageScreenshot },
+      ctx.log,
+      signal,
+    ),
   );
 }
 
